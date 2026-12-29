@@ -1,445 +1,541 @@
-// Steady Crypto Basket — live spot paper bot for predicted-crypto-week-02.
-// Node 22+, standard library only.
-//
-// Scoring is annualized MPPM(gamma=10) across eight UTC day splits and a
-// paid place needs MPPM > 0. At gamma=10 the variance penalty is roughly
-// five times daily variance, while crypto moves 2-4% a day, so this bot
-// deliberately trades steadiness for return:
-//   * spot only — no perps, leverage or shorts, hence no liquidation floor
-//   * five liquid majors, base targets summing to 24% of equity, 28% cap
-//   * per-coin trend (20-day SMA) and realized-volatility scaling, plus a
-//     market-wide correlation brake when every coin is below trend
-//   * staged hourly slices (<=2 orders/tick) that shrink while the
-//     >=10 tagged-fills gate is unmet, so the ramp itself clears the gate
-//   * drawdown brake: -2.5% from peak halves targets, -4% zeroes them
-//   * every order tagged mf1.<commit8>.<n>, sequence persisted pre-post
-//
-// predicted.gg serves no quotes; prices/history come from Coinbase
-// Exchange public daily candles, with REFERENCE_PRICES / mark fallback.
-// Env: CT_API_KEY, RACE_COMMIT8 required live; see README for options.
-// CLI: node bot.mjs --selftest  (deterministic simulation, no network)
+#!/usr/bin/env node
+// Steady Crypto Basket — predicted-crypto-week-02 paper spot bot.
+// Small diversified spot basket (BTC/ETH/SOL/XRP/LTC, base weights sum
+// 24% of equity, gross cap 28%, per-coin cap 12%, rest in cash). Each
+// weight is scaled by a 20-day trend filter (below the average -> 35%)
+// and realised volatility; a correlation brake cuts further when the
+// whole basket is below trend, and a drawdown governor halves exposure
+// at -2.5% from peak equity and flattens it at -4%. Rebalancing is
+// gradual: at most ORDERS_PER_TICK sliced market orders per hourly tick.
+// Node 22+ standard library only; spot only, sells never exceed holdings.
+//   node bot.mjs --selftest  deterministic offline simulation
+//   node bot.mjs             live loop (ONCE=1 for a single tick)
+//   DRY_RUN=1 / OFFLINE=1    print plan only / skip Coinbase prices
+import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+export const SYMBOLS = ["BTC", "ETH", "SOL", "XRP", "LTC"];
+export const BASE_WEIGHTS = { BTC: 0.09, ETH: 0.06, SOL: 0.04, XRP: 0.03, LTC: 0.02 };
+export const PER_COIN_CAP = 0.12;
+export const DEFAULT_MAX_GROSS_FRAC = 0.28;
+export const TREND_WINDOW = 20;
+export const TREND_CUT = 0.35;
+export const TARGET_ANNUAL_VOL = 0.6;
+export const VOL_SCALE_MIN = 0.4;
+export const VOL_SCALE_MAX = 1.15;
+export const DRAWDOWN_HALVE = -0.025;
+export const DRAWDOWN_FLAT = -0.04;
+export const EARLY_FILL_THRESHOLD = 10;
+export const EARLY_SLICE_FRAC = 0.025; // <=2.5% of equity per early slice
+export const NORMAL_SLICE_FRAC = 0.05;
+export const MIN_SLICE_USD = 25; // dust floor
+// Sizing fallback for OFFLINE mode / selftest seeding only; the exchange
+// always fills at the real market price.
+export const REFERENCE_PRICES = { BTC: 95000, ETH: 3400, SOL: 210, XRP: 2.4, LTC: 105 };
+const COINBASE_BASE = "https://api.exchange.coinbase.com";
+const DEFAULT_API_URL = "https://api.predicted.gg";
+const DEFAULT_RACE_END_UTC = "2027-01-04T21:54:00Z";
 
-export const DEFAULT_WEIGHTS = { BTC: 0.09, ETH: 0.06, SOL: 0.04, XRP: 0.03, LTC: 0.02 };
-const COMMIT8_RE = /^[0-9a-f]{8}$/i;
-const ASSET_CLASS = 'crypto';
-const TIME_IN_FORCE = 'gtc';
-const PER_COIN_CAP = 0.12;
-const MIN_ORDER_NOTIONAL = 10; // skip dust slices that only burn fees
+export function clamp(x, lo, hi) { return Math.min(hi, Math.max(lo, x)); }
 
-// ---------- pure helpers (exported for --selftest) ----------
-
-export function parseCoinbaseCandles(rows) {
-  // Coinbase rows: [time, low, high, open, close, volume], newest first.
-  if (!Array.isArray(rows)) return [];
-  const points = [];
-  for (const row of rows) {
-    const t = Number(row?.[0]);
-    const close = Number(row?.[4]);
-    if (Number.isFinite(t) && Number.isFinite(close) && close > 0) points.push([t, close]);
-  }
-  points.sort((a, b) => a[0] - b[0]);
-  return points.map(([, close]) => close);
+export function sma(values, window = TREND_WINDOW) {
+  const slice = values.slice(-window);
+  return slice.length ? slice.reduce((a, b) => a + b, 0) / slice.length : NaN;
 }
 
-const mean = (xs) => xs.reduce((a, b) => a + b, 0) / xs.length;
-
-export function realizedVol(closes, n = 20) {
-  const window = closes.slice(-(n + 1));
-  if (window.length < 6) return null;
+// Annualised realised volatility from daily closes (log returns).
+export function realisedVol(closes, window = TREND_WINDOW) {
+  const slice = closes.slice(-(window + 1));
+  if (slice.length < 3) return NaN;
   const rets = [];
-  for (let i = 1; i < window.length; i++) rets.push(Math.log(window[i] / window[i - 1]));
-  const m = mean(rets);
-  return Math.sqrt(mean(rets.map((r) => (r - m) ** 2)));
+  for (let i = 1; i < slice.length; i++) {
+    if (slice[i - 1] > 0 && slice[i] > 0) rets.push(Math.log(slice[i] / slice[i - 1]));
+  }
+  if (rets.length < 2) return NaN;
+  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const variance = rets.reduce((a, r) => a + (r - mean) ** 2, 0) / (rets.length - 1);
+  return Math.sqrt(variance) * Math.sqrt(365);
 }
 
-export function trendScale(closes) {
-  if (!closes || closes.length < 21) return 0.7; // thin history: stay cautious
-  const last = closes[closes.length - 1];
-  const sma20 = mean(closes.slice(-20));
-  if (last >= sma20 * 1.02) return 1.0;
-  if (last >= sma20) return 0.85;
-  if (last >= sma20 * 0.95) return 0.5;
-  return 0.35;
+// Manipulation-proof performance measure (Goetzmann et al.), rf = 0:
+// MPPM = 1/(1-gamma) * ln(mean((1+r)^(1-gamma))). Gamma=10 heavily
+// penalises left-tail losses. Constant r gives ln(1+r); zeros give 0.
+export function mppm(returns, gamma = 10) {
+  if (!Array.isArray(returns) || returns.length === 0) return 0;
+  if (gamma === 1) {
+    return returns.reduce((a, r) => a + Math.log1p(Math.max(r, -0.999999)), 0)
+      / returns.length;
+  }
+  const exponent = 1 - gamma;
+  let sum = 0;
+  for (const r of returns) sum += Math.pow(1 + Math.max(r, -0.999999), exponent);
+  return Math.log(sum / returns.length) / exponent;
 }
 
-export function symbolTarget(base, closes) {
-  const vol = closes?.length ? realizedVol(closes) : null;
-  const volScale = vol ? Math.min(1, Math.max(0.35, 0.022 / vol)) : 0.8;
-  return Math.min(PER_COIN_CAP, base * trendScale(closes) * volScale);
-}
-
-export function computeTargets(weights, histories, maxGross, drawdownScale = 1) {
-  const targets = {};
-  let belowTrend = 0;
-  let withHistory = 0;
-  for (const [sym, base] of Object.entries(weights)) {
-    targets[sym] = symbolTarget(base, histories[sym]) * drawdownScale;
-    const closes = histories[sym];
-    if (closes?.length >= 21) {
-      withHistory += 1;
-      if (closes[closes.length - 1] < mean(closes.slice(-20))) belowTrend += 1;
-    }
+// Coinbase candles arrive newest-first: [time, low, high, open, close, vol].
+// Normalise to ascending objects, dropping malformed rows.
+export function parseCoinbaseCandles(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const row of raw) {
+    if (!Array.isArray(row) || row.length < 6) continue;
+    const [time, low, high, open, close, volume] = row.map(Number);
+    if (![time, low, high, open, close].every(Number.isFinite) || close <= 0) continue;
+    out.push({ time, low, high, open, close, volume: Number.isFinite(volume) ? volume : 0 });
   }
-  // Correlation brake: when the whole basket is below trend, crypto
-  // drawdowns arrive together, so cut gross exposure another 30%.
-  if (withHistory >= 3 && belowTrend === withHistory) {
-    for (const sym of Object.keys(targets)) targets[sym] *= 0.7;
-  }
-  const gross = Object.values(targets).reduce((a, b) => a + b, 0);
-  if (gross > maxGross) {
-    for (const sym of Object.keys(targets)) targets[sym] *= maxGross / gross;
-  }
-  return targets;
+  return out.sort((a, b) => a.time - b.time);
 }
 
 export function drawdownScale(equity, peakEquity) {
-  if (!peakEquity || peakEquity <= 0) return 1;
-  const dd = 1 - equity / peakEquity;
-  if (dd >= 0.04) return 0;
-  if (dd >= 0.025) return 0.5;
+  if (!(peakEquity > 0) || !(equity > 0)) return 1;
+  const dd = equity / peakEquity - 1;
+  if (dd <= DRAWDOWN_FLAT) return 0;
+  if (dd <= DRAWDOWN_HALVE) return 0.5;
   return 1;
 }
 
-/**
- * Plan up to maxOrders slice orders toward targets.
- * Buys fill largest relative gaps first; sells only on clear overweight
- * (position > 1.4x target and gap > 1.5% of equity) to avoid churn.
- * Slice cap 2.5% of equity; while fillsSeen < 12 the cap shrinks so the
- * remaining buy gap splits into enough slices to clear the fills gate.
- */
-export function planOrders({ equity, targets, positions, maxOrders = 2, urgent = false, fillsSeen = 99 }) {
-  const minSlice = Math.max(MIN_ORDER_NOTIONAL, equity * 0.004);
-  let maxSlice = equity * (urgent ? 0.04 : 0.025);
-  const fillsNeeded = Math.max(0, 12 - fillsSeen);
-  if (fillsNeeded > 0 && !urgent) {
-    let totalBuyGap = 0;
-    for (const [sym, w] of Object.entries(targets)) {
-      const pos = positions[sym] ?? { qty: 0, price: null };
-      if (pos.price) totalBuyGap += Math.max(0, equity * w - pos.qty * pos.price);
-    }
-    if (totalBuyGap > 0) maxSlice = Math.min(maxSlice, Math.max(minSlice, totalBuyGap / fillsNeeded));
+// Core strategy: prices + daily close history -> target weights.
+// Returns { targets, gross, downtrendCount, brake, ddScale, details }.
+export function computeTargets({
+  prices, history = {}, equity = 0, peakEquity = 0,
+  baseWeights = BASE_WEIGHTS, maxGrossFrac = DEFAULT_MAX_GROSS_FRAC,
+} = {}) {
+  const symbols = Object.keys(baseWeights);
+  const details = {};
+  let downtrendCount = 0;
+  for (const sym of symbols) {
+    const closes = Array.isArray(history[sym]) ? history[sym].filter((c) => c > 0) : [];
+    const price = prices?.[sym] > 0 ? prices[sym] : closes.at(-1) ?? NaN;
+    const average = closes.length >= 5 ? sma(closes) : NaN;
+    const belowTrend = Number.isFinite(average) && Number.isFinite(price) && price < average;
+    if (belowTrend) downtrendCount += 1;
+    const vol = realisedVol(closes);
+    const volScale = Number.isFinite(vol) && vol > 0
+      ? clamp(TARGET_ANNUAL_VOL / vol, VOL_SCALE_MIN, VOL_SCALE_MAX) : 1;
+    details[sym] = {
+      price, sma20: average, belowTrend, vol, volScale,
+      trendFactor: belowTrend ? TREND_CUT : 1,
+    };
   }
-  const gaps = [];
-  for (const [sym, w] of Object.entries(targets)) {
-    const pos = positions[sym] ?? { qty: 0, price: null };
-    if (!pos.price) continue;
-    const targetNotional = equity * w;
-    const current = pos.qty * pos.price;
-    const gap = targetNotional - current;
-    if (gap > minSlice) {
-      gaps.push({ symbol: sym, side: 'buy', notional: Math.min(gap, maxSlice), rel: gap / Math.max(targetNotional, 1) });
-    } else if (gap < -equity * 0.015 && current > targetNotional * 1.4 && pos.qty > 0) {
-      gaps.push({ symbol: sym, side: 'sell', notional: Math.min(-gap, maxSlice, current), rel: -gap / Math.max(current, 1) });
-    }
+  // Correlation brake: the whole basket below trend means coins are
+  // falling together, so cut beyond the per-coin trend factor.
+  let brake = 1;
+  if (symbols.length > 0 && downtrendCount === symbols.length) brake = 0.6;
+  else if (downtrendCount >= Math.max(2, symbols.length - 1)) brake = 0.8;
+  const ddScale = drawdownScale(equity, peakEquity);
+  const targets = {};
+  for (const sym of symbols) {
+    const d = details[sym];
+    targets[sym] = clamp(
+      baseWeights[sym] * d.trendFactor * d.volScale * brake * ddScale, 0, PER_COIN_CAP);
   }
-  gaps.sort((a, b) => b.rel - a.rel);
-  return gaps.slice(0, urgent ? Math.max(maxOrders, 3) : maxOrders)
-    .map(({ symbol, side, notional }) => ({ symbol, side, notional }));
+  // Gross cap: scale all weights down proportionally, keeping the shape.
+  let gross = symbols.reduce((a, s) => a + targets[s], 0);
+  if (gross > maxGrossFrac && gross > 0) {
+    const k = maxGrossFrac / gross;
+    for (const sym of symbols) targets[sym] *= k;
+    gross = maxGrossFrac;
+  }
+  return { targets, gross, downtrendCount, brake, ddScale, details };
 }
 
-export function mppm(dailyReturns, gamma = 10, periodsPerYear = 365) {
-  const t = dailyReturns.length;
-  const s = dailyReturns.reduce((a, r) => a + (1 + r) ** (1 - gamma), 0) / t;
-  return (periodsPerYear / (1 - gamma)) * Math.log(s);
+// ------------------------------------------------------------ configuration
+// Parse "BTC=0.09,ETH=0.06,..."; unknown/non-positive entries ignored,
+// empty result falls back to the base basket.
+export function parseTargetWeights(text) {
+  if (!text) return { ...BASE_WEIGHTS };
+  const out = {};
+  for (const part of String(text).split(",")) {
+    const [rawSym, rawVal] = part.split("=").map((s) => s?.trim());
+    const sym = rawSym?.toUpperCase();
+    const val = Number(rawVal);
+    if (SYMBOLS.includes(sym) && Number.isFinite(val) && val > 0) out[sym] = val;
+  }
+  return Object.keys(out).length ? out : { ...BASE_WEIGHTS };
 }
 
-export function sessionInfo(now, raceEndUtc) {
-  const msLeft = new Date(raceEndUtc).getTime() - now.getTime();
+function envFlag(name) {
+  return process.env[name] === "1" || process.env[name]?.toLowerCase() === "true";
+}
+
+export function loadConfig() {
+  const dryRun = envFlag("DRY_RUN");
+  const apiKey = process.env.CT_API_KEY || "";
+  const commit8 = (process.env.RACE_COMMIT8 || "").trim().toLowerCase();
+  if (!dryRun) {
+    if (!apiKey) throw new Error("CT_API_KEY is required in live mode (or set DRY_RUN=1)");
+    if (!/^[0-9a-f]{8}$/.test(commit8)) {
+      throw new Error("RACE_COMMIT8 must be exactly 8 hex characters in live mode");
+    }
+  } else if (commit8 && !/^[0-9a-f]{8}$/.test(commit8)) {
+    throw new Error("RACE_COMMIT8, when set, must be exactly 8 hex characters");
+  }
+  const raceEnd = new Date(process.env.RACE_END_UTC || DEFAULT_RACE_END_UTC);
+  if (Number.isNaN(raceEnd.getTime())) throw new Error("RACE_END_UTC is not a valid date");
   return {
-    date: now.toISOString().slice(0, 10),
-    open: msLeft > 0,
-    afterClose: msLeft <= 0,
-    minutesToClose: Math.floor(msLeft / 60000),
-    isRaceDate: msLeft > 0,
+    dryRun,
+    offline: envFlag("OFFLINE"),
+    once: envFlag("ONCE"),
+    apiKey,
+    commit8: commit8 || "00000000",
+    apiUrl: (process.env.PREDICTED_API_URL || process.env.CT_API_URL || DEFAULT_API_URL)
+      .replace(/\/+$/, ""),
+    stateFile: process.env.BOT_STATE_FILE || "bot-state.json",
+    raceEnd,
+    ordersPerTick: Math.max(1, Math.floor(Number(process.env.ORDERS_PER_TICK) || 2)),
+    pollSec: Math.max(60, Math.floor(Number(process.env.POLL_INTERVAL_SEC) || 3600)),
+    maxGrossFrac: clamp(Number(process.env.MAX_GROSS_FRAC) || DEFAULT_MAX_GROSS_FRAC, 0.05, 0.5),
+    baseWeights: parseTargetWeights(process.env.TARGET_WEIGHTS),
   };
 }
 
-// ---------- IO ----------
-
-function requiredEnv(name) {
-  const val = process.env[name]?.trim();
-  if (!val) throw new Error(`Missing required environment variable: ${name}`);
-  return val;
+// ------------------------------------------------------------------- state
+// Persisted: order seq (client_order_id mf1.<commit8>.<n> never repeats),
+// peak equity, lifetime counters. Seq is saved BEFORE each order is sent,
+// so a crash mid-request skips a number instead of risking a duplicate.
+export function loadState(file) {
+  const fallback = { seq: 0, peakEquity: 0, ordersPlaced: 0, fillsSeen: 0 };
+  try {
+    if (!existsSync(file)) return { ...fallback };
+    const p = JSON.parse(readFileSync(file, "utf8"));
+    return {
+      seq: Math.max(0, Math.floor(Number(p.seq) || 0)),
+      peakEquity: Math.max(0, Number(p.peakEquity) || 0),
+      ordersPlaced: Math.max(0, Math.floor(Number(p.ordersPlaced) || 0)),
+      fillsSeen: Math.max(0, Math.floor(Number(p.fillsSeen) || 0)),
+    };
+  } catch { return { ...fallback }; }
 }
 
-async function apiJson(baseUrl, apiKey, path, init = {}) {
-  const res = await fetch(`${baseUrl.replace(/\/+$/, '')}${path}`, {
-    ...init,
-    headers: {
-      accept: 'application/json',
-      'content-type': 'application/json',
-      authorization: `Bearer ${apiKey}`,
-      ...(init.headers ?? {}),
-    },
+export function saveState(file, state) {
+  const tmp = join(dirname(file) || ".", `.${file.split("/").at(-1)}.tmp`);
+  writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n");
+  renameSync(tmp, file); // atomic: no half-written state after a crash
+}
+
+// -------------------------------------------------------------------- APIs
+async function fetchJson(url, options = {}) {
+  const res = await fetch(url, {
+    ...options,
+    headers: { "content-type": "application/json", ...(options.headers || {}) },
+    signal: AbortSignal.timeout(20_000),
   });
-  const body = await res.text();
-  if (!res.ok) throw new Error(`HTTP ${res.status} ${path}: ${body.slice(0, 300)}`);
-  return JSON.parse(body);
-}
-
-async function fetchCoinbaseHistory(symbol) {
-  const url = `https://api.exchange.coinbase.com/products/${symbol}-USD/candles?granularity=86400`;
-  const res = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'steady-crypto-basket/2.0' } });
-  if (!res.ok) throw new Error(`Coinbase HTTP ${res.status} for ${symbol}`);
-  return parseCoinbaseCandles(await res.json());
-}
-
-function parseWeights(raw) {
-  if (!raw) return { ...DEFAULT_WEIGHTS };
-  const out = {};
-  for (const pair of raw.split(',')) {
-    const [sym, val] = pair.split('=');
-    const n = Number(val);
-    if (sym?.trim() && Number.isFinite(n) && n >= 0) out[sym.trim().toUpperCase()] = n;
+  const text = await res.text();
+  let body = null;
+  try { body = text ? JSON.parse(text) : null; } catch { body = { raw: text }; }
+  if (!res.ok) {
+    throw new Error(`${options.method || "GET"} ${url} -> ${res.status}: `
+      + `${body?.error || body?.message || text.slice(0, 200)}`);
   }
-  if (!Object.keys(out).length) throw new Error('TARGET_WEIGHTS parsed empty');
+  return body;
+}
+
+function apiHeaders(cfg) { return { authorization: `Bearer ${cfg.apiKey}` }; }
+
+export async function fetchAccount(cfg) {
+  const body = await fetchJson(`${cfg.apiUrl}/v1/account`, { headers: apiHeaders(cfg) });
+  const acct = body?.account ?? body ?? {};
+  return {
+    equity: Number(acct.equity ?? acct.portfolio_value ?? acct.balance ?? 0),
+    cash: Number(acct.cash ?? acct.buying_power ?? 0),
+  };
+}
+
+// Normalise positions to { BTC: qty }; bare array or wrapped, field
+// variants tolerated, non-basket symbols left untouched.
+export function normalisePositions(body) {
+  const rows = Array.isArray(body) ? body : body?.positions ?? body?.data ?? [];
+  const out = {};
+  for (const row of rows) {
+    const sym = String(row?.symbol ?? "").toUpperCase().replace(/-USD$/, "");
+    const qty = Number(row?.qty ?? row?.quantity ?? row?.amount ?? 0);
+    if (SYMBOLS.includes(sym) && Number.isFinite(qty) && qty !== 0) out[sym] = qty;
+  }
   return out;
 }
 
-function parseReferencePrices() {
-  const out = {};
-  for (const pair of (process.env.REFERENCE_PRICES ?? '').split(',')) {
-    const [sym, val] = pair.split('=');
-    const n = Number(val);
-    if (sym?.trim() && Number.isFinite(n) && n > 0) out[sym.trim().toUpperCase()] = n;
-  }
-  return out;
+export async function fetchPositions(cfg) {
+  return normalisePositions(
+    await fetchJson(`${cfg.apiUrl}/v1/positions`, { headers: apiHeaders(cfg) }));
 }
 
-function loadState(file) {
-  if (existsSync(file)) {
-    try { return JSON.parse(readFileSync(file, 'utf8')); } catch { /* fresh state below */ }
-  }
-  return { seq: 0, ordersPlaced: 0, fillsSeen: 0, peakEquity: 0, perDay: {} };
+export async function placeOrder(cfg, order) {
+  return fetchJson(`${cfg.apiUrl}/v1/orders`, {
+    method: "POST",
+    headers: apiHeaders(cfg),
+    body: JSON.stringify({
+      symbol: `${order.symbol}-USD`,
+      asset_class: "crypto",
+      side: order.side,
+      qty: String(order.qty),
+      order_type: "market",
+      time_in_force: "gtc",
+      client_order_id: order.clientOrderId,
+    }),
+  });
 }
 
-function saveState(file, state) {
-  writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`, 'utf8');
-}
-
-// ---------- one tick ----------
-
-async function tick(cfg, state) {
-  const now = new Date();
-  const sess = sessionInfo(now, cfg.raceEndUtc);
-  if (!sess.open) {
-    console.log(`[${now.toISOString()}] race window over; idle`);
-    return sess;
-  }
-  let equity;
-  let positions;
-  if (cfg.dryRun) {
-    equity = cfg.dryEquity;
-    positions = cfg.simPositions;
-  } else {
-    const [account, posList] = await Promise.all([
-      apiJson(cfg.baseUrl, cfg.apiKey, '/v1/account'),
-      apiJson(cfg.baseUrl, cfg.apiKey, '/v1/positions'),
-    ]);
-    equity = Number(account.equity ?? 0);
-    if (!Number.isFinite(equity) || equity <= 0) throw new Error('Account equity unavailable or non-positive');
-    positions = {};
-    for (const p of posList.items ?? []) {
-      positions[String(p.symbol).replace(/-USD$/, '')] = {
-        qty: Number(p.qty ?? 0),
-        price: p.mark_price != null ? Number(p.mark_price) : null,
-      };
+// Daily closes from Coinbase public candles. A failed symbol degrades to
+// reference-price-only instead of aborting the tick.
+export async function fetchHistory(symbols) {
+  const history = {};
+  const prices = {};
+  await Promise.all(symbols.map(async (sym) => {
+    try {
+      const url = `${COINBASE_BASE}/products/${sym}-USD/candles?granularity=86400`;
+      const candles = parseCoinbaseCandles(await fetchJson(url));
+      history[sym] = candles.map((c) => c.close);
+      if (candles.length) prices[sym] = candles.at(-1).close;
+    } catch (err) {
+      console.error(`coinbase ${sym}: ${err.message}`);
+      history[sym] = [];
     }
-  }
-  state.peakEquity = Math.max(state.peakEquity || 0, equity);
-  const ddScale = drawdownScale(equity, state.peakEquity);
+    if (!(prices[sym] > 0)) prices[sym] = REFERENCE_PRICES[sym];
+  }));
+  return { history, prices };
+}
 
-  const histories = {};
-  for (const sym of Object.keys(cfg.weights)) {
-    let closes = [];
-    if (!cfg.offline) {
-      try { closes = await fetchCoinbaseHistory(sym); }
-      catch (err) { console.warn(`[${now.toISOString()}] ${err.message}; fallback price for ${sym}`); }
-    }
-    histories[sym] = closes;
-    const price = closes.length ? closes[closes.length - 1]
-      : cfg.referencePrices[sym] ?? positions[sym]?.price ?? null;
-    positions[sym] = { qty: positions[sym]?.qty ?? 0, price };
-    if (!price) console.warn(`[${now.toISOString()}] no price for ${sym}; skipping it this tick`);
+// ------------------------------------------------------------ order planning
+// At most ordersPerTick sliced orders toward targets. Sells of overweight
+// coins first (gross falls before new buying), largest gap first within a
+// side. Early slices (fills<10) <=2.5% of equity, later <=5%; dust gaps
+// skipped; sells never exceed the quantity held.
+export function planOrders({
+  equity, holdingsQty = {}, prices, targets, fillsSeen = 0, ordersPerTick = 2,
+}) {
+  if (!(equity > 0)) return [];
+  const sliceCapUsd = equity
+    * (fillsSeen < EARLY_FILL_THRESHOLD ? EARLY_SLICE_FRAC : NORMAL_SLICE_FRAC);
+  // Improvement: scale the dust floor with equity (0.05%, at least
+  // MIN_SLICE_USD) so a large account does not waste its two orders
+  // per tick chasing economically meaningless gaps.
+  const dustUsd = Math.max(MIN_SLICE_USD, equity * 0.0005);
+  const candidates = [];
+  for (const sym of Object.keys(targets)) {
+    const price = prices?.[sym];
+    if (!(price > 0)) continue;
+    const heldQty = Math.max(0, holdingsQty[sym] || 0);
+    const gapUsd = targets[sym] * equity - heldQty * price;
+    if (Math.abs(gapUsd) < dustUsd) continue;
+    const sliceUsd = Math.min(Math.abs(gapUsd), sliceCapUsd);
+    if (sliceUsd < dustUsd) continue;
+    const side = gapUsd > 0 ? "buy" : "sell";
+    let qty = sliceUsd / price;
+    if (side === "sell") qty = Math.min(qty, heldQty);
+    if (!(qty > 0)) continue;
+    candidates.push({ symbol: sym, side, qty, notionalUsd: qty * price, gapUsd });
   }
+  candidates.sort((a, b) => (a.side !== b.side
+    ? (a.side === "sell" ? -1 : 1)
+    : Math.abs(b.gapUsd) - Math.abs(a.gapUsd)));
+  return candidates.slice(0, Math.max(0, ordersPerTick));
+}
 
-  const targets = computeTargets(cfg.weights, histories, cfg.maxGross, ddScale);
-  const urgent = state.fillsSeen < 12 && sess.minutesToClose < 180;
+// -------------------------------------------------------------------- tick
+export async function runTick(cfg, state) {
+  if (Date.now() >= cfg.raceEnd.getTime()) {
+    console.log(JSON.stringify({ event: "race_over", raceEnd: cfg.raceEnd.toISOString() }));
+    return { done: true, newOrders: 0 };
+  }
+  let equity = 100_000; // paper default when no account is read (dry run)
+  let holdingsQty = {};
+  if (!cfg.dryRun) {
+    equity = (await fetchAccount(cfg)).equity;
+    holdingsQty = await fetchPositions(cfg);
+  }
+  const { history, prices } = cfg.offline
+    ? { history: {}, prices: { ...REFERENCE_PRICES } }
+    : await fetchHistory(Object.keys(cfg.baseWeights));
+  if (equity > state.peakEquity) state.peakEquity = equity;
+  if (!cfg.dryRun) saveState(cfg.stateFile, state);
+  const { targets, gross, downtrendCount, brake, ddScale } = computeTargets({
+    prices, history, equity, peakEquity: state.peakEquity,
+    baseWeights: cfg.baseWeights, maxGrossFrac: cfg.maxGrossFrac,
+  });
   const planned = planOrders({
-    equity, targets, positions,
-    maxOrders: cfg.ordersPerTick, urgent, fillsSeen: state.fillsSeen,
+    equity, holdingsQty, prices, targets,
+    fillsSeen: state.fillsSeen, ordersPerTick: cfg.ordersPerTick,
   });
-  const gross = Object.values(targets).reduce((a, b) => a + b, 0);
-  console.log(`[${now.toISOString()}] equity=${equity.toFixed(2)} ddScale=${ddScale} `
-    + `targetGross=${(gross * 100).toFixed(1)}% `
-    + `targets=${Object.entries(targets).map(([s, w]) => `${s}:${(w * 100).toFixed(1)}%`).join(' ')} `
-    + `ordersPlaced=${state.ordersPlaced} fillsSeen=${state.fillsSeen}${urgent ? ' URGENT' : ''}`);
-
+  let newOrders = 0;
   for (const order of planned) {
-    state.seq += 1;
+    state.seq += 1; // reserve the tag number before sending anything
     const clientOrderId = `mf1.${cfg.commit8}.${state.seq}`;
-    const price = positions[order.symbol].price;
-    const request = order.side === 'buy'
-      ? {
-        client_order_id: clientOrderId, symbol: `${order.symbol}-USD`,
-        asset_class: ASSET_CLASS, side: 'buy', type: 'market',
-        notional: order.notional.toFixed(2), time_in_force: TIME_IN_FORCE,
-      }
-      : {
-        client_order_id: clientOrderId, symbol: `${order.symbol}-USD`,
-        asset_class: ASSET_CLASS, side: 'sell', type: 'market',
-        qty: Math.min(positions[order.symbol].qty, order.notional / price).toFixed(6),
-        time_in_force: TIME_IN_FORCE,
-      };
     if (cfg.dryRun) {
-      console.log(`[DRY_RUN] would POST /v1/orders ${JSON.stringify(request)}`);
-      const qty = order.notional / price;
-      cfg.simPositions[order.symbol].qty += order.side === 'buy' ? qty : -qty;
-      state.ordersPlaced += 1;
-      state.fillsSeen += 1;
+      console.log(JSON.stringify({ event: "dry_run_order", clientOrderId, ...order }));
       continue;
     }
-    // Persist seq BEFORE posting: a crash can never reuse a client_order_id.
     saveState(cfg.stateFile, state);
     try {
-      const accepted = await apiJson(cfg.baseUrl, cfg.apiKey, '/v1/orders', {
-        method: 'POST', body: JSON.stringify(request),
-      });
+      const result = await placeOrder(cfg, { ...order, clientOrderId });
       state.ordersPlaced += 1;
-      state.perDay[sess.date] = (state.perDay[sess.date] ?? 0) + 1;
-      const filledQty = Number(accepted.order?.filled_qty ?? 0);
-      const status = accepted.order?.status ?? 'accepted';
-      if (filledQty > 0 || status === 'filled' || status === 'partially_filled') state.fillsSeen += 1;
-      console.log(`[${now.toISOString()}] ${order.side} $${order.notional.toFixed(2)} ${order.symbol} `
-        + `id=${clientOrderId} status=${status} filled_qty=${filledQty}`);
-    } catch (err) {
-      // One rejected order must not kill the tick; seq stays consumed.
-      console.error(`[${now.toISOString()}] order ${clientOrderId} rejected: ${err.message}`);
-    }
-    saveState(cfg.stateFile, state);
-  }
-  if (!cfg.dryRun) saveState(cfg.stateFile, state);
-  return sess;
-}
-
-// ---------- selftest: deterministic simulation, no network ----------
-
-function selftest() {
-  let seed = 42;
-  const rand = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
-  const startPrices = { BTC: 90000, ETH: 3200, SOL: 140, XRP: 2.1, LTC: 95 };
-  const histories = {};
-  for (const [sym, p0] of Object.entries(startPrices)) {
-    const closes = [p0];
-    for (let i = 1; i < 60; i++) closes.push(closes[i - 1] * (1 + (rand() - 0.48) * 0.03));
-    histories[sym] = closes;
-  }
-  let equity = 100000;
-  const positions = {};
-  for (const sym of Object.keys(DEFAULT_WEIGHTS)) {
-    positions[sym] = { qty: 0, price: histories[sym][histories[sym].length - 1] };
-  }
-  let seq = 0;
-  let fills = 0;
-  let maxGrossSeen = 0;
-  const dailyReturns = [0, 0]; // first partial splits missed: flat
-  for (let day = 0; day < 5; day++) {
-    const equityStart = equity;
-    for (let t = 0; t < 24; t++) {
-      const targets = computeTargets(DEFAULT_WEIGHTS, histories, 0.28, drawdownScale(equity, 100000));
-      const planned = planOrders({
-        equity, targets, positions, maxOrders: 2,
-        urgent: day === 4 && fills < 12, fillsSeen: fills,
-      });
-      for (const o of planned) {
-        seq += 1;
-        fills += 1;
-        if (!new RegExp(`^mf1\\.[0-9a-f]{8}\\.${seq}$`).test(`mf1.deadbeef.${seq}`)) {
-          throw new Error('tag format');
-        }
-        const qty = o.notional / positions[o.symbol].price;
-        positions[o.symbol].qty += o.side === 'buy' ? qty : -qty;
+      newOrders += 1;
+      const status = String(result?.status ?? result?.order?.status ?? "").toLowerCase();
+      if (!status || ["filled", "partially_filled", "accepted", "new"].includes(status)) {
+        state.fillsSeen += 1;
       }
-      const gross = Object.values(positions).reduce((a, p) => a + p.qty * p.price, 0) / equity;
-      maxGrossSeen = Math.max(maxGrossSeen, gross);
+      saveState(cfg.stateFile, state);
+    } catch (err) { // one rejected order must not abort the tick
+      console.error(`order ${clientOrderId} rejected: ${err.message}`);
     }
-    const drift = [0.008, -0.012, 0.006, 0.002, -0.004][day];
-    for (const sym of Object.keys(positions)) {
-      const move = drift + (rand() - 0.5) * 0.02;
-      const old = positions[sym].price;
-      positions[sym].price = old * (1 + move);
-      equity += positions[sym].qty * (positions[sym].price - old);
-      histories[sym].push(positions[sym].price);
+  }
+  console.log(JSON.stringify({
+    event: "tick",
+    ts: new Date().toISOString(),
+    equity,
+    held: Object.values(holdingsQty).filter((q) => q > 0).length,
+    ordersPlaced: state.ordersPlaced,
+    fillsSeen: state.fillsSeen,
+    newOrders,
+    targetGross: Number(gross.toFixed(4)),
+    targetGrossPct: Number((gross * 100).toFixed(2)),
+    downtrendCount, brake, ddScale, dryRun: cfg.dryRun,
+  }));
+  return { done: false, newOrders };
+}
+
+// ---------------------------------------------------------------- selftest
+// Deterministic, network-free simulation: fixed sine-based noise (no RNG,
+// identical every run). 40 seed days, an 18-day uptrend where the basket
+// builds toward its capped target, then a 25-day downtrend where trend
+// filter + correlation brake + drawdown governor pull gross far below
+// normal. Four ticks per day, <=2 sliced orders each, filled at day price.
+function syntheticReturn(day, coinIndex, drift) {
+  return drift
+    + 0.006 * Math.sin(day * 1.7 + coinIndex * 2.3)
+    + 0.003 * Math.cos(day * 0.9 + coinIndex * 1.1);
+}
+
+export function runSelftest() {
+  const failures = [];
+  const check = (name, ok) => { if (!ok) failures.push(name); };
+
+  const candles = parseCoinbaseCandles([
+    [300, 9, 11, 10, 10.5, 5], [100, 7, 9, 8, 8.5, 3], [200, 8, 10, 9, 9.5, 4],
+    ["bad", 1, 2, 3, 4, 5], [400, 1, 2, 3, 0, 5],
+  ]);
+  check("parseCoinbaseCandles sorts and filters",
+    candles.length === 3 && candles[0].time === 100 && candles.at(-1).close === 10.5);
+  check("mppm of zero returns is 0", Math.abs(mppm([0, 0, 0], 10)) < 1e-12);
+  check("mppm of constant +1% is ln(1.01)",
+    Math.abs(mppm([0.01, 0.01, 0.01], 10) - Math.log(1.01)) < 1e-9);
+  check("mppm gamma=10 punishes a loss more than the mean return",
+    mppm([0.02, 0.02, -0.05], 10) < (0.02 + 0.02 - 0.05) / 3);
+  const capped = computeTargets({
+    prices: { ...REFERENCE_PRICES }, history: {}, equity: 100_000, peakEquity: 100_000,
+    baseWeights: { BTC: 0.2, ETH: 0.2, SOL: 0.2, XRP: 0.2, LTC: 0.2 }, maxGrossFrac: 0.28,
+  });
+  check("computeTargets respects per-coin and gross caps",
+    capped.gross <= 0.28 + 1e-9
+    && Object.values(capped.targets).every((w) => w <= PER_COIN_CAP + 1e-9));
+  const earlyPlan = planOrders({
+    equity: 100_000, holdingsQty: {}, prices: { ...REFERENCE_PRICES },
+    targets: { ...BASE_WEIGHTS }, fillsSeen: 0, ordersPerTick: 2,
+  });
+  check("early slices <=2.5% of equity, max 2 per tick",
+    earlyPlan.length === 2 && earlyPlan.every((o) => o.notionalUsd <= 2500 + 1e-6));
+
+  const history = {};
+  const prices = {};
+  SYMBOLS.forEach((sym, i) => {
+    history[sym] = [];
+    let p = REFERENCE_PRICES[sym] * Math.exp(-0.003 * 40);
+    for (let day = 0; day < 40; day++) {
+      p *= 1 + syntheticReturn(day, i, 0.003);
+      history[sym].push(p);
     }
-    dailyReturns.push(equity / equityStart - 1);
+    prices[sym] = p;
+  });
+  let cash = 100_000;
+  const qty = Object.fromEntries(SYMBOLS.map((s) => [s, 0]));
+  let peakEquity = cash;
+  let fills = 0;
+  let maxGrossPct = 0;
+  let maxActualGrossPct = 0;
+  const dailyReturns = [];
+  const normalGrossSamples = [];
+  const downtrendGrossSamples = [];
+  const equityNow = () => cash + SYMBOLS.reduce((a, s) => a + qty[s] * prices[s], 0);
+  const phases = [
+    { days: 18, drift: 0.005, samples: normalGrossSamples },
+    { days: 25, drift: -0.018, samples: downtrendGrossSamples },
+  ];
+  let day = 40;
+  for (const phase of phases) {
+    for (let d = 0; d < phase.days; d++, day++) {
+      const startEquity = equityNow();
+      SYMBOLS.forEach((sym, i) => {
+        prices[sym] *= 1 + syntheticReturn(day, i, phase.drift);
+        history[sym].push(prices[sym]);
+      });
+      for (let tick = 0; tick < 4; tick++) {
+        const equity = equityNow();
+        peakEquity = Math.max(peakEquity, equity);
+        const { targets, gross } = computeTargets({ prices, history, equity, peakEquity });
+        maxGrossPct = Math.max(maxGrossPct, gross * 100);
+        if (tick === 0 && d >= phase.days - 5) phase.samples.push(gross * 100);
+        const orders = planOrders({
+          equity, holdingsQty: qty, prices, targets, fillsSeen: fills, ordersPerTick: 2,
+        });
+        for (const order of orders) {
+          const notional = order.qty * prices[order.symbol];
+          if (order.side === "buy") {
+            if (notional > cash) continue;
+            cash -= notional;
+            qty[order.symbol] += order.qty;
+          } else {
+            cash += notional;
+            qty[order.symbol] -= order.qty;
+          }
+          fills += 1;
+        }
+        const heldUsd = SYMBOLS.reduce((a, s) => a + qty[s] * prices[s], 0);
+        maxActualGrossPct = Math.max(maxActualGrossPct, (heldUsd / equityNow()) * 100);
+      }
+      dailyReturns.push(equityNow() / startEquity - 1);
+    }
   }
-  // Correlation brake check: all coins in a downtrend cuts gross further.
-  const downHistories = {};
-  for (const sym of Object.keys(DEFAULT_WEIGHTS)) {
-    downHistories[sym] = Array.from({ length: 30 }, (_, i) => 100 - i);
-  }
-  const downGross = Object.values(computeTargets(DEFAULT_WEIGHTS, downHistories, 0.28))
-    .reduce((a, b) => a + b, 0);
-  const result = {
+  const avg = (xs) => xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.length);
+  const normalGrossPct = avg(normalGrossSamples);
+  const downtrendGrossPct = avg(downtrendGrossSamples);
+  const mppmGamma10 = mppm(dailyReturns, 10);
+  check("at least 10 fills", fills >= 10);
+  check("max gross within 28% cap", maxGrossPct <= 28 + 1e-9);
+  check("downtrend gross clearly below normal", downtrendGrossPct < normalGrossPct * 0.6);
+  check("mppm gamma=10 is finite", Number.isFinite(mppmGamma10));
+  check("equity stayed positive", equityNow() > 0);
+  console.log(JSON.stringify({
     fills,
-    maxGrossPct: +(maxGrossSeen * 100).toFixed(2),
-    downtrendGrossPct: +(downGross * 100).toFixed(2),
-    dailyReturnsPct: dailyReturns.map((r) => +(r * 100).toFixed(3)),
-    mppmGamma10: +mppm(dailyReturns, 10, 365).toFixed(4),
-    mppmFlat: mppm([0, 0, 0, 0, 0]),
-    sessionCheck: sessionInfo(new Date('2026-12-29T15:00:00Z'), '2027-01-04T21:54:00Z'),
-  };
-  console.log(JSON.stringify(result, null, 2));
-  if (fills < 10) throw new Error(`selftest: only ${fills} fills (<10 gate)`);
-  if (maxGrossSeen > 0.29) throw new Error(`selftest: gross ${(maxGrossSeen * 100).toFixed(1)}% over cap`);
-  if (downGross > 0.06) throw new Error(`selftest: downtrend gross ${(downGross * 100).toFixed(1)}% too high`);
-  if (!result.sessionCheck.open) throw new Error('selftest: 2026-12-29 should be inside race window');
-  console.log('SELFTEST PASS');
-}
-
-// ---------- main ----------
-
-async function main() {
-  if (process.argv.includes('--selftest')) { selftest(); return; }
-  const dryRun = process.env.DRY_RUN === '1';
-  const cfg = {
-    baseUrl: process.env.PREDICTED_API_URL?.trim() || process.env.CT_API_URL?.trim() || 'https://api.predicted.gg',
-    apiKey: dryRun ? '' : requiredEnv('CT_API_KEY'),
-    commit8: (dryRun ? process.env.RACE_COMMIT8?.trim() || 'deadbeef' : requiredEnv('RACE_COMMIT8')).toLowerCase(),
-    weights: parseWeights(process.env.TARGET_WEIGHTS?.trim()),
-    maxGross: Math.min(0.5, Math.max(0.05, Number(process.env.MAX_GROSS_FRAC ?? '0.28'))),
-    raceEndUtc: process.env.RACE_END_UTC?.trim() || '2027-01-04T21:54:00Z',
-    pollSec: Math.max(60, Number(process.env.POLL_INTERVAL_SEC ?? '3600')),
-    ordersPerTick: Math.max(1, Number(process.env.ORDERS_PER_TICK ?? '2')),
-    stateFile: resolve(process.env.BOT_STATE_FILE?.trim() || 'bot-state.json'),
-    referencePrices: parseReferencePrices(),
-    offline: process.env.OFFLINE === '1',
-    dryRun,
-    dryEquity: Number(process.env.DRY_EQUITY ?? '100000'),
-    simPositions: {},
-  };
-  if (!COMMIT8_RE.test(cfg.commit8)) throw new Error('RACE_COMMIT8 must be exactly 8 hex characters');
-  for (const sym of Object.keys(cfg.weights)) cfg.simPositions[sym] = { qty: 0, price: null };
-  const state = dryRun
-    ? { seq: 0, ordersPlaced: 0, fillsSeen: 0, peakEquity: 0, perDay: {} }
-    : loadState(cfg.stateFile);
-  console.log(`Starting Steady Crypto Basket dryRun=${dryRun} `
-    + `symbols=${Object.keys(cfg.weights).join(',')} commit8=${cfg.commit8} `
-    + `raceEnd=${cfg.raceEndUtc} poll=${cfg.pollSec}s state=${cfg.stateFile}`);
-  while (true) {
-    let sess = null;
-    try { sess = await tick(cfg, state); }
-    catch (err) { console.error(`[${new Date().toISOString()}] tick error: ${err.message}`); }
-    if (process.env.ONCE === '1') break;
-    if (sess?.afterClose) { console.log('Race window over; exiting.'); break; }
-    await new Promise((r) => setTimeout(r, cfg.pollSec * 1000));
+    maxGrossPct: Number(maxGrossPct.toFixed(2)),
+    maxActualGrossPct: Number(maxActualGrossPct.toFixed(2)),
+    normalGrossPct: Number(normalGrossPct.toFixed(2)),
+    downtrendGrossPct: Number(downtrendGrossPct.toFixed(2)),
+    mppmGamma10: Number(mppmGamma10.toFixed(6)),
+    finalEquity: Number(equityNow().toFixed(2)),
+    peakEquity: Number(peakEquity.toFixed(2)),
+    simulatedDays: dailyReturns.length,
+  }));
+  if (failures.length) {
+    console.log(`SELFTEST FAIL: ${failures.join("; ")}`);
+    process.exitCode = 1;
+  } else {
+    console.log("SELFTEST PASS");
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  main().catch((err) => { console.error(err.message); process.exit(1); });
+// -------------------------------------------------------------------- main
+async function main() {
+  if (process.argv.includes("--selftest")) { runSelftest(); return; }
+  const cfg = loadConfig();
+  const state = loadState(cfg.stateFile);
+  for (;;) {
+    const { done } = await runTick(cfg, state);
+    if (done || cfg.once) return;
+    await new Promise((resolve) => setTimeout(resolve, cfg.pollSec * 1000));
+  }
+}
+
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isMain) {
+  main().catch((err) => { console.error(err.message); process.exitCode = 1; });
 }
